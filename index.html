@@ -771,7 +771,10 @@ async function abrirDetalhe(id){
   document.getElementById('detalhe-content').innerHTML=`
     <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;margin-bottom:.75rem">
       <div class="text-muted">Início: ${new Date(c.inicio).toLocaleString('pt-BR')}${c.fim?' · Fim: '+new Date(c.fim).toLocaleString('pt-BR'):''}</div>
-      ${ativa?`<button class="btn btn-danger" style="font-size:12px;padding:6px 14px" onclick="encerrarContagemDetalhe(${id})">✓ Encerrar Contagem</button>`:''}
+      ${ativa?`<div style="display:flex;gap:8px;flex-wrap:wrap">
+        <button class="btn btn-primary" style="font-size:12px;padding:6px 14px" onclick="continuarContagem(${id})">▶ Continuar Contagem</button>
+        <button class="btn btn-danger" style="font-size:12px;padding:6px 14px" onclick="encerrarContagemDetalhe(${id})">✓ Encerrar</button>
+      </div>`:''}
     </div>
     ${rows.length?`<div style="overflow-x:auto"><table class="tbl"><thead><tr><th>EAN</th><th>Nome</th><th>Qtd</th><th>Validade</th>${ativa?'<th></th>':''}</tr></thead><tbody>
     ${rows.map(r=>`<tr>
@@ -783,6 +786,12 @@ async function abrirDetalhe(id){
     </tr>`).join('')}
     </tbody></table></div>`:'<div class="text-muted">Nenhum item.</div>'}`;
   document.getElementById('modal-detalhe').classList.add('open');
+}
+
+function continuarContagem(id){
+  currentContagemId=id;
+  fecharModal('modal-detalhe');
+  showPage('contagem');
 }
 
 async function encerrarContagemDetalhe(id){
