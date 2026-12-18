@@ -79,6 +79,7 @@
   .tab-content{display:none}.tab-content.active{display:block}
   .search-results{background:var(--bg3);border:1px solid var(--border);border-radius:8px;margin-top:4px;max-height:220px;overflow-y:auto}
   .search-item{padding:10px 14px;cursor:pointer;transition:background .15s;border-bottom:1px solid rgba(255,255,255,.04)}
+  button.search-item{display:block;width:100%;text-align:left;border:0;border-bottom:1px solid rgba(255,255,255,.04);border-radius:0;background:none;color:inherit;font:inherit}
   .search-item:last-child{border-bottom:none}
   .search-item:hover,.search-item:active{background:var(--bg4)}
   .search-item-name{font-size:13px;font-weight:500}
@@ -272,7 +273,8 @@
         <button class="btn btn-ghost" onclick="submitManualScanner()">OK</button>
       </div>
     </div>
-    <div style="margin-top:.75rem;display:flex;justify-content:flex-end">
+    <div style="margin-top:.75rem;display:flex;justify-content:space-between;gap:8px">
+      <button class="btn btn-ghost" onclick="pararScanner();abrirInserir('nome')">Buscar produto</button>
       <button class="btn btn-ghost" onclick="pararScanner()">Fechar</button>
     </div>
   </div>
@@ -282,9 +284,10 @@
 <div class="modal-bg" id="modal-inserir">
   <div class="modal" style="max-width:460px">
     <h3>Inserir Produto</h3>
+    <div id="busca-produto-aviso" role="status" class="alert alert-info" style="display:none;margin-bottom:.75rem"></div>
     <div class="tab-bar">
       <button class="tab-btn active" id="tab-ean-btn" onclick="switchTab('ean')">Por EAN</button>
-      <button class="tab-btn" id="tab-nome-btn" onclick="switchTab('nome')">Busca por Nome</button>
+      <button class="tab-btn" id="tab-nome-btn" onclick="switchTab('nome')">Nome ou código</button>
     </div>
     <div class="tab-content active" id="tab-ean">
       <div class="form-group">
@@ -298,8 +301,8 @@
     </div>
     <div class="tab-content" id="tab-nome">
       <div class="form-group">
-        <label>Nome do produto</label>
-        <input id="busca-nome" placeholder="Digite o nome..." oninput="buscarPorNome()" autocomplete="off">
+        <label>Nome ou código do Datamac</label>
+        <input id="busca-nome" placeholder="Digite o nome ou código..." oninput="buscarPorNome()" autocomplete="off">
         <div id="nome-results" style="display:none" class="search-results"></div>
       </div>
       <div id="produto-selecionado-nome" style="display:none;margin-bottom:.75rem">
@@ -552,92 +555,124 @@ async function encerrarContagem(){
 }
 
 // ===== SCANNER =====
-let scannerStream=null,scannerRAF=null,scannerActive=false;
+const formatosVarejo={ean_8:8,ean_13:13,upc_a:12};
+let scannerStream=null,scannerRAF=null,scannerSessao=0;
+function gtinValido(codigo){
+  if(!/^\d{8}$|^\d{12,13}$/.test(codigo))return false;
+  let soma=0;
+  for(let i=codigo.length-2,peso=3;i>=0;i--,peso=4-peso)soma+=Number(codigo[i])*peso;
+  return (10-soma%10)%10===Number(codigo.at(-1));
+}
+function candidatoScanner(resultados){
+  const codigos=new Set(resultados.filter(r=>formatosVarejo[r.format]===r.rawValue?.length&&gtinValido(r.rawValue)).map(r=>r.rawValue));
+  return codigos.size===1?codigos.values().next().value:null;
+}
+function recorteScanner(video,guia){
+  const v=video.getBoundingClientRect(),g=guia.getBoundingClientRect();
+  const w=video.videoWidth,h=video.videoHeight;
+  if(!w||!h||!v.width||!v.height)return null;
+  const escala=Math.max(v.width/w,v.height/h);
+  const esquerda=v.left+(v.width-w*escala)/2,topo=v.top+(v.height-h*escala)/2;
+  const x=Math.max(0,(Math.max(g.left,v.left)-esquerda)/escala);
+  const y=Math.max(0,(Math.max(g.top,v.top)-topo)/escala);
+  const fimX=Math.min(w,(Math.min(g.right,v.right)-esquerda)/escala);
+  const fimY=Math.min(h,(Math.min(g.bottom,v.bottom)-topo)/escala);
+  return fimX>x&&fimY>y?[x,y,fimX-x,fimY-y]:null;
+}
+function erroScanner(msg){
+  const el=document.getElementById('scanner-error');
+  el.className='alert alert-info';el.textContent=msg;el.style.display='block';
+  document.getElementById('scan-status').textContent='Use a busca ou digite o código.';
+}
+function desligarCamera(){
+  if(scannerRAF!==null){cancelAnimationFrame(scannerRAF);scannerRAF=null;}
+  scannerStream?.getTracks().forEach(t=>t.stop());scannerStream=null;
+  const video=document.getElementById('scanner-video');
+  video.pause();video.srcObject=null;
+}
 async function abrirScanner(){
+  ++revisaoEAN;
+  const sessao=++scannerSessao;
+  desligarCamera();
   document.getElementById('modal-scanner').classList.add('open');
-  document.getElementById('scan-status').textContent='Iniciando câmera...';
+  const status=document.getElementById('scan-status');
+  status.textContent='Iniciando câmera...';
   document.getElementById('scan-detected').style.display='none';
   document.getElementById('scanner-error').style.display='none';
   document.getElementById('manual-ean-scanner').value='';
-  scannerActive=true;
   try{
-    scannerStream=await navigator.mediaDevices.getUserMedia({video:{facingMode:{ideal:'environment'},width:{ideal:1280},height:{ideal:720}}});
+    const disponiveis=typeof BarcodeDetector==='undefined'?[]:await BarcodeDetector.getSupportedFormats();
+    if(sessao!==scannerSessao)return;
+    const formatos=disponiveis.filter(f=>Object.hasOwn(formatosVarejo,f));
+    if(!formatos.length){erroScanner('Leitura automática indisponível neste navegador.');return;}
+    const detector=new BarcodeDetector({formats:formatos});
+    const stream=await navigator.mediaDevices.getUserMedia({video:{facingMode:{ideal:'environment'},width:{ideal:1280},height:{ideal:720}}});
+    if(sessao!==scannerSessao){stream.getTracks().forEach(t=>t.stop());return;}
+    scannerStream=stream;
     const video=document.getElementById('scanner-video');
-    video.srcObject=scannerStream;
+    video.srcObject=stream;
     await video.play();
-
-    // ativa foco contínuo via applyConstraints
+    if(sessao!==scannerSessao)return;
     try{
-      const track=scannerStream.getVideoTracks()[0];
-      const caps=track.getCapabilities&&track.getCapabilities()||{};
+      const track=stream.getVideoTracks()[0],caps=track.getCapabilities?.()||{};
       const adv={};
-      if(caps.focusMode&&caps.focusMode.includes('continuous'))adv.focusMode='continuous';
-      if(caps.exposureMode&&caps.exposureMode.includes('continuous'))adv.exposureMode='continuous';
-      if(caps.whiteBalanceMode&&caps.whiteBalanceMode.includes('continuous'))adv.whiteBalanceMode='continuous';
+      for(const k of ['focusMode','exposureMode','whiteBalanceMode'])if(caps[k]?.includes('continuous'))adv[k]='continuous';
       if(Object.keys(adv).length)await track.applyConstraints({advanced:[adv]});
-    }catch(e){/* ignora se câmera não suportar */}
-
-    // toque na tela força foco no ponto tocado
-    video.addEventListener('click',async(e)=>{
-      try{
-        const track=scannerStream&&scannerStream.getVideoTracks()[0];
-        if(!track)return;
-        const caps=track.getCapabilities&&track.getCapabilities()||{};
-        if(caps.focusMode&&caps.focusMode.includes('manual')){
-          const rect=video.getBoundingClientRect();
-          const x=(e.clientX-rect.left)/rect.width;
-          const y=(e.clientY-rect.top)/rect.height;
-          await track.applyConstraints({advanced:[{focusMode:'manual',focusDistance:0}]});
-          setTimeout(async()=>{
-            try{await track.applyConstraints({advanced:[{focusMode:'continuous'}]});}catch(e){}
-          },800);
-        }
-      }catch(e){}
-    });
-
-    document.getElementById('scan-status').textContent='Aponte para o código · toque na tela para focar';
-    if('BarcodeDetector' in window){
-      const formats=await BarcodeDetector.getSupportedFormats();
-      const detector=new BarcodeDetector({formats});
-      loopDetector(detector);
-    } else {
-      document.getElementById('scanner-error').style.display='block';
-      document.getElementById('scanner-error').innerHTML='<div class="alert alert-info">Detecção automática indisponível. Use a entrada manual abaixo.</div>';
-    }
+    }catch(e){/* O ajuste depende do aparelho. */}
+    if(sessao!==scannerSessao)return;
+    status.textContent='Centralize um código inteiro dentro da moldura.';
+    loopDetector(detector,video,sessao);
   }catch(e){
-    document.getElementById('scanner-error').style.display='block';
-    document.getElementById('scanner-error').innerHTML=`<div class="alert alert-error">Câmera indisponível: ${e.message}</div>`;
-    document.getElementById('scan-status').textContent='Erro';
+    if(sessao!==scannerSessao)return;
+    desligarCamera();
+    erroScanner('Não consegui iniciar a câmera. Confira a permissão do navegador.');
   }
 }
-function loopDetector(detector){
-  if(!scannerActive)return;
-  const video=document.getElementById('scanner-video');
-  if(video.readyState<2){scannerRAF=requestAnimationFrame(()=>loopDetector(detector));return;}
-  detector.detect(video).then(b=>{
-    if(b&&b.length){
-      const code=b[0].rawValue;
-      if(code){try{navigator.vibrate&&navigator.vibrate(100);}catch(e){}
-        document.getElementById('scan-detected').textContent='✓ '+code;
-        document.getElementById('scan-detected').style.display='block';
-        setTimeout(()=>{pararScanner();processarEAN(code);},600);return;}
+function loopDetector(detector,video,sessao){
+  const tela=document.createElement('canvas'),ctx=tela.getContext('2d');
+  if(!ctx){desligarCamera();erroScanner('Leitura automática indisponível neste navegador.');return;}
+  const guia=document.querySelector('.scanner-frame');
+  let anterior=null,ultimoQuadro=-1,ultimaAnalise=-Infinity,erros=0;
+  async function quadro(agora){
+    if(sessao!==scannerSessao)return;
+    const recorte=video.readyState>=2&&video.currentTime!==ultimoQuadro&&agora-ultimaAnalise>=90&&recorteScanner(video,guia);
+    if(recorte){
+      if(agora-ultimaAnalise>750)anterior=null;
+      ultimoQuadro=video.currentTime;ultimaAnalise=agora;
+      try{
+        const w=Math.round(recorte[2]),h=Math.round(recorte[3]);
+        if(tela.width!==w||tela.height!==h){tela.width=w;tela.height=h;}
+        ctx.drawImage(video,...recorte,0,0,w,h);
+        const codigo=candidatoScanner(await detector.detect(tela));
+        if(sessao!==scannerSessao)return;
+        erros=0;
+        if(codigo&&codigo===anterior){
+          try{navigator.vibrate?.(80);}catch(e){}
+          pararScanner();processarEAN(codigo);return;
+        }
+        anterior=codigo;
+      }catch(e){
+        if(sessao!==scannerSessao)return;
+        anterior=null;
+        if(++erros>=3){desligarCamera();erroScanner('Falha na leitura automática.');return;}
+      }
     }
-    scannerRAF=requestAnimationFrame(()=>loopDetector(detector));
-  }).catch(()=>{scannerRAF=requestAnimationFrame(()=>loopDetector(detector));});
+    scannerRAF=requestAnimationFrame(quadro);
+  }
+  scannerRAF=requestAnimationFrame(quadro);
 }
 function pararScanner(){
-  scannerActive=false;
-  if(scannerRAF){cancelAnimationFrame(scannerRAF);scannerRAF=null;}
-  if(scannerStream){scannerStream.getTracks().forEach(t=>t.stop());scannerStream=null;}
-  document.getElementById('scanner-video').srcObject=null;
-  fecharModal('modal-scanner');
+  ++scannerSessao;desligarCamera();fecharModal('modal-scanner');
 }
 function submitManualScanner(){const v=document.getElementById('manual-ean-scanner').value.trim();if(!v)return;pararScanner();processarEAN(v);}
 
 // ===== INSERIR =====
-function abrirInserir(){
-  switchTab('ean');
-  document.getElementById('manual-ean').value='';
+function abrirInserir(aba='ean',aviso='',codigo=''){
+  ++revisaoBusca;++revisaoEAN;
+  switchTab(aba);
+  const status=document.getElementById('busca-produto-aviso');
+  status.textContent=aviso;status.style.display=aviso?'block':'none';
+  document.getElementById('manual-ean').value=codigo;
   document.getElementById('busca-nome').value='';
   document.getElementById('nome-results').style.display='none';
   document.getElementById('produto-selecionado-nome').style.display='none';
@@ -655,37 +690,54 @@ function switchTab(t){
 }
 function confirmarManualEAN(){const v=document.getElementById('manual-ean').value.trim();if(!v)return;fecharModal('modal-inserir');processarEAN(v);}
 
+let carregandoBusca=null,revisaoBusca=0,revisaoEAN=0;
+async function catalogoParaBusca(){
+  if(produtosCache.length)return produtosCache;
+  if(!carregandoBusca)carregandoBusca=(async()=>{
+    const todos=[];
+    for(let from=0;;from+=1000){
+      const{data,error}=await sb.from('produtos').select('*').order('nome').order('ean').range(from,from+999);
+      if(error)throw error;
+      todos.push(...(data||[]));
+      if(!data||data.length<1000)break;
+    }
+    return todos;
+  })().finally(()=>{carregandoBusca=null;});
+  return carregandoBusca;
+}
+function normalizarBusca(v){return String(v??'').normalize('NFD').replace(/[\u0300-\u036f]/g,'').toLowerCase();}
 async function buscarPorNome(){
-  const q=document.getElementById('busca-nome').value.trim().toLowerCase();
+  const revisao=++revisaoBusca;
+  const input=document.getElementById('busca-nome'),q=normalizarBusca(input.value.trim());
   const el=document.getElementById('nome-results');
   document.getElementById('produto-selecionado-nome').style.display='none';
   document.getElementById('btn-confirmar-nome').disabled=true;
   produtoSelecionadoNome=null;
-  if(q.length<2){el.style.display='none';return;}
-  // busca no cache ou carrega tudo do servidor (com paginação)
-  if(!produtosCache.length){
-    let all=[];let from=0;
-    while(true){
-      const{data}=await sb.from('produtos').select('ean,nome').order('nome').range(from,from+999);
-      if(!data||!data.length)break;
-      all=all.concat(data);
-      if(data.length<1000)break;
-      from+=1000;
+  el.replaceChildren();el.style.display='none';
+  if(!q||q.length<2&&!/^\d$/.test(q))return;
+  try{
+    const catalogo=await catalogoParaBusca();
+    if(revisao!==revisaoBusca||normalizarBusca(input.value.trim())!==q)return;
+    produtosCache=catalogo;
+    const campo=p=>normalizarBusca(p.id_externo);
+    const matches=catalogo.filter(p=>normalizarBusca(p.nome).includes(q)||campo(p).includes(q)||p.ean===q);
+    matches.sort((a,b)=>Number(campo(b)===q||b.ean===q)-Number(campo(a)===q||a.ean===q));
+    el.style.display='block';
+    if(!matches.length){el.textContent='Nenhum produto encontrado.';return;}
+    for(const p of matches.slice(0,12)){
+      const item=document.createElement('button');item.type='button';item.className='search-item';
+      const nome=document.createElement('div');nome.className='search-item-name';nome.textContent=p.nome;
+      const cod=document.createElement('div');cod.className='search-item-ean';
+      cod.textContent=[p.id_externo!=null?'Datamac: '+p.id_externo:'',p.ean.startsWith('SEM-EAN-')?'Sem EAN':p.ean].filter(Boolean).join(' · ');
+      item.append(nome,cod);item.onclick=()=>selecionarProdutoNome(p);el.append(item);
     }
-    produtosCache=all;
+  }catch(e){
+    if(revisao!==revisaoBusca||normalizarBusca(input.value.trim())!==q)return;
+    el.style.display='block';el.textContent='Não foi possível consultar o catálogo. Confira a conexão e tente de novo.';
   }
-  const matches=produtosCache.filter(p=>p.nome.toLowerCase().includes(q)).slice(0,12);
-  el.style.display='block';
-  el.innerHTML=matches.length?matches.map(p=>`
-    <div class="search-item" onclick="selecionarProdutoNome('${p.ean.replace(/'/g,"\\'")}')">
-      <div class="search-item-name">${p.nome}</div>
-      <div class="search-item-ean">${p.ean.startsWith('SEM-EAN-')?'<span class="sem-ean-tag">sem EAN</span>':p.ean}</div>
-    </div>`).join(''):'<div class="no-results">Nenhum produto encontrado.</div>';
 }
-
-async function selecionarProdutoNome(ean){
-  const p=produtosCache.find(x=>x.ean===ean)||await sbGet('produtos','ean',ean);
-  if(!p)return;
+function selecionarProdutoNome(p){
+  ++revisaoBusca;
   produtoSelecionadoNome=p;
   document.getElementById('nome-results').style.display='none';
   document.getElementById('busca-nome').value=p.nome;
@@ -696,21 +748,43 @@ async function selecionarProdutoNome(ean){
 }
 function confirmarSelecionadoNome(){if(!produtoSelecionadoNome)return;fecharModal('modal-inserir');processarEAN(produtoSelecionadoNome.ean);}
 
+async function produtoPorEAN(ean){
+  const alternativas=[ean];
+  if(gtinValido(ean)){
+    if(ean.length===12)alternativas.push('0'+ean);
+    if(ean.length===13&&ean.startsWith('0'))alternativas.push(ean.slice(1));
+  }
+  for(const codigo of alternativas){
+    const{data,error}=await sb.from('produtos').select('ean,nome,id_externo').eq('ean',codigo).maybeSingle();
+    if(error)throw error;
+    if(data)return data;
+  }
+  return null;
+}
 async function processarEAN(ean){
-  eanAtual=ean;
-  const prod=await sbGet('produtos','ean',ean);
-  const semEan=ean.startsWith('SEM-EAN-');
-  document.getElementById('modal-produto-info').innerHTML=`
-    <div style="background:var(--bg3);border-radius:8px;padding:10px 14px">
-      ${semEan?'<div class="sem-ean-tag" style="margin-bottom:4px">sem EAN</div>':`<div style="font-size:20px;font-weight:700;letter-spacing:2px;color:var(--accent)">${ean}</div>`}
-      <div style="font-size:14px;color:var(--text2);margin-top:2px">${prod?.nome||'Produto não cadastrado'}</div>
-    </div>`;
-  document.getElementById('modal-qtd-input').value='';
-  document.getElementById('nao-relevante').checked=false;
-  document.getElementById('modal-validade').value='';
-  document.getElementById('validade-field').style.display='block';
-  document.getElementById('modal-qtd').classList.add('open');
-  setTimeout(()=>document.getElementById('modal-qtd-input').focus(),150);
+  const revisao=++revisaoEAN,contagem=currentContagemId;
+  eanAtual=null;
+  try{
+    const prod=await produtoPorEAN(ean);
+    if(revisao!==revisaoEAN||contagem!==currentContagemId)return;
+    if(!prod){abrirInserir('nome','Código '+ean+' não está no catálogo. Busque pelo nome ou pelo código do Datamac. Ainda não foi contado.',ean);return;}
+    eanAtual=prod.ean;
+    const info=document.getElementById('modal-produto-info');
+    const box=document.createElement('div');
+    box.style.cssText='background:var(--bg3);border-radius:8px;padding:10px 14px';
+    const cod=document.createElement('div');cod.style.cssText='font-weight:700;color:var(--accent)';
+    cod.textContent=prod.ean.startsWith('SEM-EAN-')?'Sem código de barras':prod.ean;
+    const nome=document.createElement('div');nome.textContent=prod.nome;
+    box.append(cod,nome);info.replaceChildren(box);
+    document.getElementById('modal-qtd-input').value='';
+    document.getElementById('nao-relevante').checked=false;
+    document.getElementById('modal-validade').value='';
+    document.getElementById('validade-field').style.display='block';
+    document.getElementById('modal-qtd').classList.add('open');
+    setTimeout(()=>document.getElementById('modal-qtd-input').focus(),150);
+  }catch(e){
+    if(revisao===revisaoEAN&&contagem===currentContagemId)abrirInserir('ean','Não foi possível consultar o catálogo. Confira a conexão e tente novamente. Nada foi contado.',ean);
+  }
 }
 function toggleValidade(){document.getElementById('validade-field').style.display=document.getElementById('nao-relevante').checked?'none':'block';}
 function formatarData(el){
@@ -731,8 +805,12 @@ async function confirmarQtd(){
   const btn=document.getElementById('btn-confirmar-qtd');
   btn.disabled=true;btn.innerHTML='<span class="loading"></span>Salvando...';
   try{
-    const prod=await sbGet('produtos','ean',eanAtual);
-    await sbInsert('itens',{contagem_id:currentContagemId,ean:eanAtual,nome:prod?.nome||'',qtd,validade,sem_ean:eanAtual.startsWith('SEM-EAN-'),ts:new Date().toISOString()});
+    const codigo=eanAtual,contagem=currentContagemId;
+    if(!codigo||contagem==null)throw Error('Selecione um produto numa contagem ativa.');
+    const prod=await produtoPorEAN(codigo);
+    if(!prod||prod.ean!==codigo)throw Error('Produto não localizado. Selecione-o de novo antes de salvar.');
+    if(eanAtual!==codigo||currentContagemId!==contagem)throw Error('A contagem ou o produto mudou. Confira antes de salvar.');
+    await sbInsert('itens',{contagem_id:contagem,ean:codigo,nome:prod.nome,qtd,validade,sem_ean:codigo.startsWith('SEM-EAN-'),ts:new Date().toISOString()});
     fecharModal('modal-qtd');
     await renderItensContagem();
   }catch(e){alert('Erro ao salvar: '+e.message);setSyncStatus('error','Erro: '+e.message);}
