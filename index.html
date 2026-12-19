@@ -679,7 +679,6 @@ function abrirInserir(aba='ean',aviso='',codigo=''){
   document.getElementById('btn-confirmar-nome').disabled=true;
   produtoSelecionadoNome=null;
   document.getElementById('modal-inserir').classList.add('open');
-  setTimeout(()=>document.getElementById('manual-ean').focus(),150);
 }
 function switchTab(t){
   ['ean','nome'].forEach(x=>{
@@ -690,7 +689,7 @@ function switchTab(t){
 }
 function confirmarManualEAN(){const v=document.getElementById('manual-ean').value.trim();if(!v)return;fecharModal('modal-inserir');processarEAN(v);}
 
-let carregandoBusca=null,revisaoBusca=0,revisaoEAN=0;
+let carregandoBusca=null,revisaoBusca=0,revisaoEAN=0,idExternoAtual=null;
 async function catalogoParaBusca(){
   if(produtosCache.length)return produtosCache;
   if(!carregandoBusca)carregandoBusca=(async()=>{
@@ -722,6 +721,15 @@ async function buscarPorNome(){
     const campo=p=>normalizarBusca(p.id_externo);
     const matches=catalogo.filter(p=>normalizarBusca(p.nome).includes(q)||campo(p).includes(q)||p.ean===q);
     matches.sort((a,b)=>Number(campo(b)===q||b.ean===q)-Number(campo(a)===q||a.ean===q));
+    mostrarOpcoesProdutos(matches);
+  }catch(e){
+    if(revisao!==revisaoBusca||normalizarBusca(input.value.trim())!==q)return;
+    el.style.display='block';el.textContent='Não foi possível consultar o catálogo. Confira a conexão e tente de novo.';
+  }
+}
+function mostrarOpcoesProdutos(matches){
+  const el=document.getElementById('nome-results');
+  el.replaceChildren();
     el.style.display='block';
     if(!matches.length){el.textContent='Nenhum produto encontrado.';return;}
     for(const p of matches.slice(0,12)){
@@ -731,10 +739,6 @@ async function buscarPorNome(){
       cod.textContent=[p.id_externo!=null?'Datamac: '+p.id_externo:'',p.ean.startsWith('SEM-EAN-')?'Sem EAN':p.ean].filter(Boolean).join(' · ');
       item.append(nome,cod);item.onclick=()=>selecionarProdutoNome(p);el.append(item);
     }
-  }catch(e){
-    if(revisao!==revisaoBusca||normalizarBusca(input.value.trim())!==q)return;
-    el.style.display='block';el.textContent='Não foi possível consultar o catálogo. Confira a conexão e tente de novo.';
-  }
 }
 function selecionarProdutoNome(p){
   ++revisaoBusca;
@@ -746,34 +750,48 @@ function selecionarProdutoNome(p){
   document.getElementById('sel-ean-display').textContent=p.ean.startsWith('SEM-EAN-')?'Sem código de barras':'EAN: '+p.ean;
   document.getElementById('btn-confirmar-nome').disabled=false;
 }
-function confirmarSelecionadoNome(){if(!produtoSelecionadoNome)return;fecharModal('modal-inserir');processarEAN(produtoSelecionadoNome.ean);}
+function confirmarSelecionadoNome(){if(!produtoSelecionadoNome)return;fecharModal('modal-inserir');return processarEAN(produtoSelecionadoNome.ean,{exato:true,idExterno:produtoSelecionadoNome.id_externo});}
 
-async function produtoPorEAN(ean){
+async function procurarPorEAN(ean,{exato=false}={}){
   const alternativas=[ean];
-  if(gtinValido(ean)){
+  if(!exato&&gtinValido(ean)){
     if(ean.length===12)alternativas.push('0'+ean);
     if(ean.length===13&&ean.startsWith('0'))alternativas.push(ean.slice(1));
   }
+  const {data,error}=await sb.from('produtos').select('ean,nome,id_externo').in('ean',alternativas);
+  if(error)throw error;
+  const encontrados=[];
   for(const codigo of alternativas){
-    const{data,error}=await sb.from('produtos').select('ean,nome,id_externo').eq('ean',codigo).maybeSingle();
-    if(error)throw error;
-    if(data)return data;
+    const registros=(data||[]).filter(p=>p.ean===codigo);
+    if(registros.length>1)throw Error('Código duplicado no cadastro.');
+    encontrados.push(...registros);
   }
-  return null;
+  return encontrados;
 }
-async function processarEAN(ean){
+function mesmoIdExterno(a,b){return String(a??'').trim()===String(b??'').trim();}
+async function processarEAN(ean,opcoes={}){
   const revisao=++revisaoEAN,contagem=currentContagemId;
-  eanAtual=null;
+  eanAtual=null;idExternoAtual=null;
   try{
-    const prod=await produtoPorEAN(ean);
+    const encontrados=await procurarPorEAN(ean,opcoes);
     if(revisao!==revisaoEAN||contagem!==currentContagemId)return;
+    if(encontrados.length>1){
+      abrirInserir('nome','Este código tem dois cadastros. Confira o nome e o código do Datamac abaixo antes de contar.',ean);
+      mostrarOpcoesProdutos(encontrados);
+      return;
+    }
+    const prod=encontrados[0];
+    if(opcoes.exato&&prod&&!mesmoIdExterno(prod.id_externo,opcoes.idExterno)){
+      abrirInserir('nome','O cadastro mudou. Busque e selecione o produto novamente. Nada foi contado.',ean);
+      return;
+    }
     if(!prod){abrirInserir('nome','Código '+ean+' não está no catálogo. Busque pelo nome ou pelo código do Datamac. Ainda não foi contado.',ean);return;}
-    eanAtual=prod.ean;
+    eanAtual=prod.ean;idExternoAtual=prod.id_externo;
     const info=document.getElementById('modal-produto-info');
     const box=document.createElement('div');
     box.style.cssText='background:var(--bg3);border-radius:8px;padding:10px 14px';
     const cod=document.createElement('div');cod.style.cssText='font-weight:700;color:var(--accent)';
-    cod.textContent=prod.ean.startsWith('SEM-EAN-')?'Sem código de barras':prod.ean;
+    cod.textContent=[prod.ean.startsWith('SEM-EAN-')?'Sem código de barras':prod.ean,prod.id_externo!=null&&prod.id_externo!==''?'Datamac: '+prod.id_externo:''].filter(Boolean).join(' · ');
     const nome=document.createElement('div');nome.textContent=prod.nome;
     box.append(cod,nome);info.replaceChildren(box);
     document.getElementById('modal-qtd-input').value='';
@@ -805,11 +823,11 @@ async function confirmarQtd(){
   const btn=document.getElementById('btn-confirmar-qtd');
   btn.disabled=true;btn.innerHTML='<span class="loading"></span>Salvando...';
   try{
-    const codigo=eanAtual,contagem=currentContagemId;
+    const codigo=eanAtual,contagem=currentContagemId,idExterno=idExternoAtual,revisao=revisaoEAN;
     if(!codigo||contagem==null)throw Error('Selecione um produto numa contagem ativa.');
-    const prod=await produtoPorEAN(codigo);
-    if(!prod||prod.ean!==codigo)throw Error('Produto não localizado. Selecione-o de novo antes de salvar.');
-    if(eanAtual!==codigo||currentContagemId!==contagem)throw Error('A contagem ou o produto mudou. Confira antes de salvar.');
+    const [prod]=await procurarPorEAN(codigo,{exato:true});
+    if(!prod||!mesmoIdExterno(prod.id_externo,idExterno))throw Error('O cadastro mudou. Selecione o produto novamente antes de salvar.');
+    if(eanAtual!==codigo||currentContagemId!==contagem||revisaoEAN!==revisao)throw Error('A contagem ou o produto mudou. Confira antes de salvar.');
     await sbInsert('itens',{contagem_id:contagem,ean:codigo,nome:prod.nome,qtd,validade,sem_ean:codigo.startsWith('SEM-EAN-'),ts:new Date().toISOString()});
     fecharModal('modal-qtd');
     await renderItensContagem();
